@@ -26,7 +26,7 @@ Choose either command for each mode. Read the hardware safety requirements below
 | Bench 5% spin test (confirm with `SPIN`) | `uv run .\dronecan_esc.py --bench-test --throttle-percent 5 --duration 3` | `.\dronecan.cmd --bench-test --throttle-percent 5 --duration 3` | No |
 | Flight Stand read-only bridge | `uv run .\dronecan_esc.py` | `.\dronecan.cmd` | Yes |
 | Flight Stand control bridge | `uv run .\dronecan_esc.py --enable-control` | `.\dronecan.cmd --enable-control` | Yes |
-| Control + AM32 arming | `uv run .\dronecan_esc.py --enable-control --send-arming` | `.\dronecan.cmd --enable-control --send-arming` | Yes |
+| AM32 manual control check (arming and a 5% cap) | `uv run .\dronecan_esc.py --enable-control --send-arming --max-throttle 5` | `.\dronecan.cmd --enable-control --send-arming --max-throttle 5` | Yes |
 | Save connection settings and bench limits without running a test | `uv run .\dronecan_esc.py --save-config` | `.\dronecan.cmd --save-config` | No |
 
 To run without changing directories, use the repository-relative script path from the repository root, for example:
@@ -226,7 +226,7 @@ The JSON `bench_max_throttle` and `bench_max_duration` fields and the `--duratio
 1. Discover the ESC; allocate a temporary Node ID when it requests one (`--no-allocation` disables this, `--allocate-node-id 124` pins it).
 2. Keep sending zero throttle `1030`; with `--send-arming`, also send `1100 Disarmed`. This also wakes an AM32 that is still in the bootloader, so `--esc-node-id` is no longer needed for that.
 3. Wait for 2 seconds of gap-free `1034` (10-second limit) without registering a Flight Stand external board.
-4. Close the temporary allocator, then register the external board under Flight Stand **Hardware** and enter the normal control loop.
+4. Close the temporary allocator, then register the external board under Flight Stand **Hardware**. Keep sending zero throttle (and `Disarmed` with `--send-arming`) while waiting for the Flight Stand API so an AM32 does not return to the bootloader because of a command gap. Enter the control loop only after registration.
 
 If allocation times out, a second requester appears, the heartbeat is lost, or `1034` does not settle within 10 seconds, the bridge aborts without registering an output that could send throttle.
 
@@ -235,10 +235,12 @@ If allocation times out, a second requester appears, the heartbeat is lost, or `
 Exit DroneCAN GUI first, then add `--send-arming` to the control command. You do not need to arm in the GUI, and you do not need to disable the ESC's `REQUIRE_ARMING` protection. This mode requires at least 10 Hz.
 
 ```powershell
-.\dronecan.cmd --enable-control --send-arming
+.\dronecan.cmd --enable-control --send-arming --max-throttle 5
 ```
 
 The bridge starts disarmed. While `1034` stays fresh and Flight Stand has not triggered a safety cutoff, disable **Activate**, set **0%**, then enable at **0%** and hold it for **at least 2 seconds** before any nonzero throttle is allowed. Moving the slider earlier restarts the sequence from output-off. Arming is not restored automatically after a safety cutoff, stale telemetry, or an interrupted bridge update; when communication works, the bridge sends `Disarmed` and zero throttle.
+
+Verified on one AM32 ESC with a Flight Stand External I/O license: the external board stayed online, voltage telemetry updated, and manual throttle spun the motor. `--max-throttle 5` limits the bridge's throttle command, not RPM or power. Higher throttle and automated tests were not part of this check.
 
 ## 9. Moving to another PC
 
@@ -266,6 +268,7 @@ Installing the Python dependencies offline does not activate Flight Stand; ask T
 - **The port is missing or busy (`PermissionError(13, ...)`)**: check Device Manager and fully exit any DroneCAN GUI, second bridge, or serial tool holding the port. Two programs cannot share one port.
 - **`Could not init SLCAN adapter, will retry` and then it continues**: common right after the adapter powers up, is released by a previous program, or re-enumerates over USB; the driver retries and recovers, so it is harmless. If retries keep failing, replug the adapter, try another USB port, and confirm nothing else holds the COM port.
 - **`A DroneCAN node is requesting an ID`**: an anonymous ESC is on the bus but the current mode is not allocating. Drop `--no-allocation` or pin an ID with `--allocate-node-id 124`; do not expect a passive `--probe-can` to allocate.
+- **`Unexpected anonymous DroneCAN Node ID request`**: an anonymous request arrived after startup allocation. The same ESC may have restarted, or another device may be on the bus. Keep the output inactive and check ESC power and the isolated CAN bus; setting `--esc-node-id` does not fix this. `Unexpected addressed DroneCAN node IDs` instead lists other identified nodes seen on the bus.
 - **`Requested node ... but already addressed CAN nodes are ...`**: the requested ID does not match the nodes on the bus. The script will not force a change; use the actual ID or drop the filter.
 - **Only `NodeStatus`, no `1034`**: AM32 may still be in the bootloader. Use `--probe-can --wake-esc`, or `--enable-control` directly (it keeps sending zero throttle to wake the ESC). If that fails, confirm the actual **Node ID** and `esc_index` from the manufacturer's documentation.
 - **Low throttle only vibrates (`1034` reports a few hundred RPM)**: a reported peak does not establish sustained rotation. Stop and disconnect power, then check phase connections, mechanical binding, and the ESC's motor settings. Do not troubleshoot a stall by increasing throttle or running it longer.

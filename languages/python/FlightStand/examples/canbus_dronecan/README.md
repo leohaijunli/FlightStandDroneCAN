@@ -26,7 +26,7 @@ Set-Location .\languages\python\FlightStand\examples\canbus_dronecan
 | 台架 5% 试转（确认词 `SPIN`） | `uv run .\dronecan_esc.py --bench-test --throttle-percent 5 --duration 3` | `.\dronecan.cmd --bench-test --throttle-percent 5 --duration 3` | 否 |
 | Flight Stand 只读桥接 | `uv run .\dronecan_esc.py` | `.\dronecan.cmd` | 是 |
 | Flight Stand 控制桥接 | `uv run .\dronecan_esc.py --enable-control` | `.\dronecan.cmd --enable-control` | 是 |
-| 控制 + AM32 解锁 | `uv run .\dronecan_esc.py --enable-control --send-arming` | `.\dronecan.cmd --enable-control --send-arming` | 是 |
+| AM32 手动控制验证（含解锁和 5% 上限） | `uv run .\dronecan_esc.py --enable-control --send-arming --max-throttle 5` | `.\dronecan.cmd --enable-control --send-arming --max-throttle 5` | 是 |
 | 保存连接设置和台架上限，不启动测试 | `uv run .\dronecan_esc.py --save-config` | `.\dronecan.cmd --save-config` | 否 |
 
 不切换目录也可以。从仓库根目录运行时，使用脚本的仓库相对路径，例如：
@@ -226,7 +226,7 @@ JSON 中的 `bench_max_throttle`、`bench_max_duration` 和命令行的 `--durat
 1. 发现电调；匿名请求时自动分配临时 Node ID（`--no-allocation` 可关闭，`--allocate-node-id 124` 可固定）。
 2. 持续发送零油门 `1030`；加 `--send-arming` 时同时发送 `1100 Disarmed`。这一步也会把仍在 Bootloader 的 AM32 唤醒到主固件，因此不必再手工指定 `--esc-node-id`。
 3. 等 `1034` 连续稳定 2 秒（10 秒上限），期间不注册 Flight Stand 外部板。
-4. 关闭临时分配器，再在 Flight Stand **Hardware** 中注册外部板并进入正常控制循环。
+4. 关闭临时分配器，再在 Flight Stand **Hardware** 中注册外部板。等待 Flight Stand API 返回期间仍发送零油门（启用 `--send-arming` 时也发送未解锁状态），以免 AM32 因指令中断退回 Bootloader。注册完成后才进入控制循环。
 
 如果分配超时、出现第二个请求者、心跳丢失，或 `1034` 在 10 秒内没有稳定下来，桥接会报错退出，不会注册可发送油门的输出。
 
@@ -235,10 +235,12 @@ JSON 中的 `bench_max_throttle`、`bench_max_duration` 和命令行的 `--durat
 先退出 DroneCAN GUI，在控制命令中加 `--send-arming`。不需要在 GUI 里另外解锁，也不需要关闭电调的 `REQUIRE_ARMING` 保护。此模式至少要求 10 Hz。
 
 ```powershell
-.\dronecan.cmd --enable-control --send-arming
+.\dronecan.cmd --enable-control --send-arming --max-throttle 5
 ```
 
 桥接启动时保持未解锁。持续收到 `1034`、且 Flight Stand 未触发安全切断时，先关闭 **Activate**、设为 **0%**，再在 **0%** 启用并保持 **至少 2 秒**，之后才允许非零油门。过早移动滑块需重新从关闭输出开始。安全切断、遥测过期或桥接更新中断后不会自动恢复解锁；通信可用时桥接会发送 `Disarmed` 和零油门。
+
+已在有 External I/O 授权的 Flight Stand 上验证：单台 AM32 外部板能保持在线，电压遥测持续更新，手动油门可驱动电机。`--max-throttle 5` 限制的是桥接发出的油门指令，不是转速或功率。本次未验证更高油门或自动测试。
 
 ## 9. 换电脑时迁移什么
 
@@ -266,6 +268,7 @@ py -3.10 -m pip download --only-binary=:all: --dest .\wheels 'flightStand==3.0.2
 - **串口不存在或被占用（`PermissionError(13, ...)`）**：核对设备管理器，完全退出占用该端口的 DroneCAN GUI、桥接副本或串口工具。同一端口不能由两个程序同时使用。
 - **`Could not init SLCAN adapter, will retry` 后继续运行**：适配器刚上电、刚被上一个程序释放或 USB 重新枚举时常见，驱动会自动重试并恢复，可忽略。若连续重试仍失败，拔插适配器、换一个 USB 口，再确认没有其他程序占用该 COM 口。
 - **`A DroneCAN node is requesting an ID`**：总线上有匿名电调，但当前模式没有分配。去掉 `--no-allocation`，或用 `--allocate-node-id 124` 固定；不要在被动 `--probe-can` 上期待自动分配。
+- **`Unexpected anonymous DroneCAN Node ID request`**：启动分配结束后又收到了匿名请求，可能是同一台电调重启，也可能是另一台设备。先保持输出未启用，检查电调供电和单电调 CAN 总线；不要靠填写 `--esc-node-id` 绕过保护。若提示 `Unexpected addressed DroneCAN node IDs`，则已收到报错里列出的其他节点。
 - **`Requested node ... but already addressed CAN nodes are ...`**：指定的 ID 与总线上已有的节点不一致。脚本不会强制改号，改用实际 ID 或去掉筛选。
 - **只有 `NodeStatus`，没有 1034**：AM32 可能还在 Bootloader。用 `--probe-can --wake-esc` 或直接 `--enable-control`（会持续发零油门唤醒）；仍不行再按厂家文档确认实际 **Node ID** 和 `esc_index`。
 - **低油门只抖动不转（`1034` 只报几百 RPM）**：遥测峰值不等于持续旋转。先停机断电，检查三相线、机械卡滞及电调电机参数；不要靠增大油门或延长堵转试验来排查故障。

@@ -66,4 +66,4 @@ uv run .\dronecan_esc.py --bench-test --throttle-percent 5 --duration 3
 | 控制桥接（不发送解锁帧） | `uv run .\dronecan_esc.py --enable-control` |
 | AM32 控制桥接，含解锁和额外 5% 油门上限 | `uv run .\dronecan_esc.py --enable-control --send-arming --max-throttle 5` |
 
-独立 AM32 台架已做过实机试转；Flight Stand 桥接目前只通过内存自检，尚未完成有授权环境下的实机联调。
+已在单台 AM32 电调上验证独立试转和 Flight Stand 手动控制。启用 External I/O 授权后，Flight Stand 能注册外部板、持续读取电压，并在 `--max-throttle 5` 限制下驱动电机转动。本次未验证更高油门或自动测试。

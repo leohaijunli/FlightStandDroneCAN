@@ -158,8 +158,11 @@ class EscMonitor:
             return f"DroneCAN node ID {controller_id} is already in use; choose another --controller-node-id."
         if any(other != key for other in self.status):
             return "More than one ESC detected. This bridge requires an isolated single-ESC bus."
-        if self.named_sources - {key[0]} or (self.allocation_requested and not allow_pending_allocation):
-            return "Another or unassigned DroneCAN node was detected. Verify the single-ESC bus and Node ID before restarting."
+        if other_nodes := sorted(self.named_sources - {key[0]}):
+            return f"Unexpected addressed DroneCAN node IDs {other_nodes} (selected ESC node {key[0]}). Check the single-ESC bus."
+        if self.allocation_requested and not allow_pending_allocation:
+            return (f"Unexpected anonymous DroneCAN Node ID request (ESC node {key[0]} may have restarted). "
+                    "Check ESC power and the single-ESC bus before restarting.")
         return None
 
     def check_feedback(self, key, now):
@@ -788,25 +791,30 @@ def connect(args, stub):
     allocator = None
     key = None
     board = None
+    board_creation = None
+    use_keepalive = args.enable_control or args.wake_esc
     commands_started = False
     interval = 1 / args.rate_hz
+    next_keepalive = -math.inf
     try:
         monitor = EscMonitor(node)
         key, allocator = discover_esc(args, node, monitor)
-        if (args.enable_control or args.wake_esc) and (conflict := monitor.conflict(
+        if use_keepalive and (conflict := monitor.conflict(
                 key, args.controller_node_id, allow_pending_allocation=allocator is not None)):
             raise BridgeError(conflict)
 
         def keepalive():
+            nonlocal commands_started, next_keepalive
+            commands_started = True
             if args.send_arming:
                 broadcast_arming(node, False)
             broadcast_command(node, key[1], 0)
+            next_keepalive = time.monotonic() + interval
 
-        if args.enable_control or args.wake_esc:
+        if use_keepalive:
             node.node_info.name = "com.tytorobotics.flightstand.dronecan"
             node.mode = dronecan.uavcan.protocol.NodeStatus().MODE_OPERATIONAL
             node.node_id = args.controller_node_id
-            commands_started = True
             wait_for_operational(node, monitor, key, args, interval, keepalive, allocator)
         else:
             monitor.check_feedback(key, time.monotonic())
@@ -815,28 +823,54 @@ def connect(args, stub):
             allocator = None
             monitor.last_allocation_request = -math.inf  # Any subsequent request now aborts, never re-arms.
 
+        def check_registration_bus(now):
+            if conflict := monitor.conflict(key, args.controller_node_id):
+                raise BridgeError(conflict)
+            monitor.check_feedback(key, now)
+
+        def register(rpc, request, *, creates_board=False):
+            nonlocal board_creation
+            if not use_keepalive:
+                return rpc(request, timeout=2)
+            check_registration_bus(time.monotonic())
+            pending = rpc.future(request, timeout=2)
+            if creates_board:
+                board_creation = pending
+            # Keep servicing CAN on this thread while Flight Stand registers the board.
+            # A gap in 1030 here can put an AM32 back in its bootloader.
+            while not pending.done():
+                now = time.monotonic()
+                check_registration_bus(now)
+                if now >= next_keepalive:
+                    keepalive()
+                node.spin(timeout=min(0.05, max(0.0, next_keepalive - time.monotonic())))
+            return pending.result()
+
         display_name = f"DroneCAN ESC ({args.port}, index {key[1]})"
         outputs = [fs.ExternalOutput(output_type=fs.ESC, min_system_value=0, max_system_value=100)] if args.enable_control else []
-        board = stub.CreateExternalBoard(
+        board = register(
+            stub.CreateExternalBoard,
             fs.CreateExternalBoardRequest(
                 external_inputs=[fs.ExternalInput(input_type=kind) for kind in INPUTS],
                 external_outputs=outputs,
                 identification={"displayName": display_name},
             ),
-            timeout=2,
+            creates_board=True,
         )
-        inputs = stub.ListInputs(fs.ListInputsRequest(), timeout=2).inputs
+        inputs = register(stub.ListInputs, fs.ListInputsRequest()).inputs
         signals = {i.input_type: i.raw_signal_name for i in inputs if i.name.startswith(board.name + "/inputs/")}
         if not all(signals.get(kind) for kind in INPUTS):
             raise BridgeError("Could not find the new Flight Stand telemetry inputs.")
 
         output_name = None
         if args.enable_control:
-            available = stub.ListOutputs(fs.ListOutputsRequest(), timeout=2).outputs
+            available = register(stub.ListOutputs, fs.ListOutputsRequest()).outputs
             output_name = next((o.name for o in available if o.name.startswith(board.name + "/outputs/") and o.output_type == fs.ESC), None)
             if not output_name:
                 raise BridgeError("Could not find the new Flight Stand ESC output.")
 
+        if use_keepalive:
+            check_registration_bus(time.monotonic())
         print(f"Connected in Flight Stand Hardware: {display_name}; ESC node {key[0]}.", flush=True)
         if output_name:
             if args.max_throttle >= 100:
@@ -864,6 +898,10 @@ def connect(args, stub):
                 node.spin(timeout=0.05)
         with suppress(Exception):
             node.close()
+        if board is None and board_creation is not None:
+            # The server can finish creating the board even if CAN fails while we wait.
+            with suppress(grpc.RpcError, grpc.FutureCancelledError, grpc.FutureTimeoutError):
+                board = board_creation.result(timeout=2)
         if board is not None:
             with suppress(grpc.RpcError):
                 stub.DisconnectBoard(fs.DisconnectBoardRequest(board_name=board.name), timeout=1)
@@ -1348,11 +1386,11 @@ def self_test():
     board_name = "/boards/self_test"
     output_name = f"{board_name}/outputs/1"
     core = fs.Core(license_feature_external_boards=True)
-    stub.ListInputs.return_value = fs.ListInputsResponse(inputs=[
+    inputs = fs.ListInputsResponse(inputs=[
         fs.Input(input_type=kind, name=f"{board_name}/inputs/{kind}", raw_signal_name=f"/signals/{kind}")
         for kind in INPUTS
     ])
-    stub.ListOutputs.return_value = fs.ListOutputsResponse(outputs=[fs.Output(name=output_name, output_type=fs.ESC)])
+    outputs = fs.ListOutputsResponse(outputs=[fs.Output(name=output_name, output_type=fs.ESC)])
 
     # Each step is one bridge iteration at the default 20 Hz.
     steps = []
@@ -1388,6 +1426,8 @@ def self_test():
     allocated_bytes = 0
     heartbeat_seen = app = False
     first_app_status = None
+    last_throttle_at = -math.inf
+    registration_started_at = None
 
     def add_handler(kind, callback):
         callbacks = handlers.setdefault(kind, [])
@@ -1399,7 +1439,7 @@ def self_test():
             callback(SimpleNamespace(transfer=source, message=message))
 
     def broadcast(message):
-        nonlocal allocated_bytes, heartbeat_seen, app
+        nonlocal allocated_bytes, heartbeat_seen, app, last_throttle_at
         kind = dronecan.get_dronecan_data_type(message)
         if kind == ALLOCATION:
             prefix = message.unique_id.to_bytes()
@@ -1409,15 +1449,20 @@ def self_test():
                 assigned_ids.append(int(message.node_id))
             return
         assert heartbeat_seen and allocated_bytes == len(uid), "ESC command sent before the allocated node was heard"
-        if not stub.CreateExternalBoard.called:
+        if not stub.GetOutput.called:
             assert message.status == 0 if kind == ARMING_STATUS else list(message.cmd) == [0]
-        if kind == ESC.RawCommand and not app:
-            app = True
-            allocated_bytes, heartbeat_seen = 0, False  # AM32 requests the same ID in the application.
+        if kind == ESC.RawCommand:
+            last_throttle_at = elapsed
+            if not app:
+                app = True
+                allocated_bytes, heartbeat_seen = 0, False  # AM32 requests the same ID in the application.
 
     def spin(timeout):
-        nonlocal elapsed, heartbeat_seen, first_app_status
+        nonlocal elapsed, heartbeat_seen, first_app_status, allocated_bytes, app
         elapsed += timeout
+        if app and not stub.GetOutput.called and elapsed - last_throttle_at >= 0.4:
+            # Model AM32 falling back to its bootloader if startup RPCs starve 1030.
+            allocated_bytes, heartbeat_seen, app = 0, False, False
         if allocated_bytes < len(uid):
             request = ALLOCATION(first_part_of_unique_id=allocated_bytes == 0)
             request.unique_id.from_bytes(uid[allocated_bytes:allocated_bytes + 6])
@@ -1429,19 +1474,43 @@ def self_test():
         if not app:
             return
         i = stub.GetOutput.call_count
-        # Before the board exists the script is settling; afterwards each step decides.
-        if stub.CreateExternalBoard.call_count == 0 or (i < len(steps) and steps[i][2]):
+        # Startup stays healthy; during control each simulated step decides.
+        if not stub.GetOutput.called or (i < len(steps) and steps[i][2]):
             if first_app_status is None:
                 first_app_status = elapsed
             deliver(ESC.Status, ESC.Status(esc_index=0, voltage=24, current=1.5, rpm=600))
 
     def create_board(request, timeout):
+        nonlocal registration_started_at
         assert first_app_status is not None and elapsed - first_app_status >= BENCH_SETTLE_SECONDS
         assert len(handlers[ALLOCATION]) == 1, "temporary allocator still active at board registration"
+        registration_started_at = elapsed
         return fs.Board(name=board_name)
+
+    def slow_registration(rpc, reply):
+        def start(request, timeout):
+            response = reply(request, timeout)
+            ready_at = elapsed + 0.6
+
+            def result(timeout=None):
+                assert elapsed >= ready_at, "registration result read without servicing CAN"
+                return response
+
+            return SimpleNamespace(done=lambda: elapsed >= ready_at, result=result)
+
+        def blocking(request, timeout):
+            nonlocal elapsed
+            pending = start(request, timeout)
+            elapsed += 0.6
+            return pending.result()
+
+        rpc.future.side_effect = start
+        rpc.side_effect = blocking
 
     def get_output(request, timeout):
         i = stub.GetOutput.call_count - 1
+        if i == 0:
+            assert elapsed - registration_started_at >= 1.8
         if i == len(steps):
             raise SimulationComplete
         active, value, _, cutoff = steps[i]
@@ -1454,7 +1523,9 @@ def self_test():
     node.add_handler.side_effect = add_handler
     node.broadcast.side_effect = broadcast
     node.spin.side_effect = spin
-    stub.CreateExternalBoard.side_effect = create_board
+    slow_registration(stub.CreateExternalBoard, create_board)
+    slow_registration(stub.ListInputs, lambda *_: inputs)
+    slow_registration(stub.ListOutputs, lambda *_: outputs)
     stub.GetOutput.side_effect = get_output
     with (
         patch.object(grpc, "insecure_channel", side_effect=AssertionError("Self-test must not connect to Flight Stand")),
@@ -1476,8 +1547,10 @@ def self_test():
         with suppress(SimulationComplete):
             connect(args, stub)
 
-    check(assigned_ids == [125, 125] and stub.CreateExternalBoard.call_count == 1,
+    check(assigned_ids == [125, 125] and stub.CreateExternalBoard.future.call_count == 1,
           "bridge reuses the temporary ID across the AM32 handoff and waits for steady telemetry before registering")
+    check(stub.ListInputs.future.called and stub.ListOutputs.future.called and stub.GetOutput.called,
+          "bridge keeps the ESC awake with disarmed zero commands during slow Flight Stand registration")
     sent = []
     for call in node.broadcast.call_args_list:
         msg = call.args[0]
